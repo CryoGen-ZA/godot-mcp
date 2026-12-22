@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""Connects AI agents and shells to the MCP server built into the Godot editor.
+
+  godot-mcp stdio                          serve MCP over stdin/stdout (what agents launch)
+  godot-mcp status                         list the open editors
+  godot-mcp start --project DIR            open the editor and wait until it is ready
+  godot-mcp tools [NAME]                   list the tools, or show one in detail
+  godot-mcp call TOOL [name=value ...]     run a tool (or: --json '{...}')
+  godot-mcp http                           show the address and token for HTTP clients
+
+With several editors open, choose one with --project DIR or by running inside its folder.
+Needs only Python 3.8+; no packages.
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+START_TIMEOUT = 180
+
+
+class BridgeError(Exception):
+    pass
+
+
+def home_dir():
+    custom = os.environ.get("GODOT_MCP_HOME")
+    if custom:
+        return Path(custom)
+    if sys.platform == "win32":
+        base = Path(os.environ["APPDATA"])
+        return base / "Godot" / "mcp"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "godot" / "mcp"
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "godot" / "mcp"
+
+
+def is_running(pid):
+    if sys.platform == "win32":
+        output = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in output
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False  # Someone else's process, so not the editor that wrote the file.
+    return True
+
+
+def list_editors():
+    editors = []
+    for file in sorted((home_dir() / "instances").glob("*.json")):
+        try:
+            info = json.loads(file.read_text(encoding="utf-8"))
+            if is_running(int(info["pid"])):
+                editors.append(info)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # Being written right now, or left over from a crash.
+    return editors
+
+
+def same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def describe(editors):
+    return "\n".join(f"  {e['project_path']}  ({e['project_name'] or 'unnamed'})" for e in editors)
+
+
+def project_folder(path):
+    path = Path(path).expanduser()
+    if path.name == "project.godot":
+        path = path.parent
+    return Path(os.path.realpath(path))
+
+
+def choose_editor(project=None):
+    editors = list_editors()
+    if project:
+        wanted = project_folder(project)
+        for editor in editors:
+            if same_path(editor["project_path"], wanted):
+                return editor
+        raise BridgeError(f"The project {wanted} is not open in the Godot editor. Open it with editor_start (command line: godot-mcp start --project {wanted}).")
+    if not editors:
+        raise BridgeError("The Godot editor is not running. Open a project with editor_start (command line: godot-mcp start --project DIR).")
+    here = Path(os.path.realpath(os.getcwd()))
+    for editor in editors:
+        root = Path(os.path.realpath(editor["project_path"]))
+        if here == root or root in here.parents:
+            return editor
+    if len(editors) == 1:
+        return editors[0]
+    raise BridgeError(f"Several projects are open. Choose one with editor_select (command line: --project DIR):\n{describe(editors)}")
+
+
+def read_token():
+    try:
+        return (home_dir() / "token").read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise BridgeError(f"Cannot read the token of the editor: {error}")
+
+
+def post(editor, message, timeout=900):
+    """Sends one JSON-RPC message. Returns the reply, or None for notifications."""
+    connection = http.client.HTTPConnection("127.0.0.1", editor["port"], timeout=timeout)
+    try:
+        body = json.dumps(message).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {read_token()}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        connection.request("POST", "/mcp", body, headers)
+        response = connection.getresponse()
+        data = response.read()
+    except (OSError, http.client.HTTPException) as error:
+        if not is_running(editor["pid"]):
+            raise BridgeError("The Godot editor was closed.")
+        raise BridgeError(f"Lost the connection to the Godot editor: {error or type(error).__name__}")
+    finally:
+        connection.close()
+    if response.status == 202:
+        return None
+    if response.status != 200:
+        raise BridgeError(f"The Godot editor refused the request ({response.status}): {data.decode('utf-8', 'replace')}")
+    return json.loads(data)
+
+
+def request(editor, method, params=None):
+    reply = post(editor, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
+    if "error" in reply:
+        raise BridgeError(reply["error"]["message"])
+    return reply["result"]
+
+
+def find_godot():
+    custom = os.environ.get("GODOT_BIN")
+    if custom:
+        if os.access(custom, os.X_OK):
+            return Path(custom)
+        raise BridgeError(f"GODOT_BIN points to {custom}, which is not a program.")
+    folder = Path(os.path.realpath(__file__)).parent.parent / "godot" / "bin"
+    candidates = [p for p in folder.glob("godot.*.editor.*") if p.is_file() and os.access(p, os.X_OK)]
+    if not candidates:
+        raise BridgeError(f"No Godot editor in {folder}. Run build.sh first, or set GODOT_BIN.")
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def create_project(folder, name):
+    if folder.exists() and any(folder.iterdir()):
+        raise BridgeError(f"{folder} is not empty, so no new project was created there.")
+    folder.mkdir(parents=True, exist_ok=True)
+    text = f'config_version=5\n\n[application]\n\nconfig/name={json.dumps(name or folder.name, ensure_ascii=False)}\n'
+    (folder / "project.godot").write_text(text, encoding="utf-8")
+
+
+def start_editor(project, headless=False, create=False, name=None, extra=()):
+    folder = project_folder(project)
+    for editor in list_editors():
+        if same_path(editor["project_path"], folder):
+            return editor, False
+    if not (folder / "project.godot").is_file():
+        if not create:
+            raise BridgeError(f"There is no Godot project in {folder} (no project.godot). Set create to make a new one.")
+        create_project(folder, name)
+    command = [str(find_godot()), "--editor", "--path", str(folder)]
+    if headless:
+        command.append("--headless")
+    command += extra
+    home_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = home_dir() / "editor.log"
+    with open(log_path, "wb") as log:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + START_TIMEOUT
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise BridgeError(f"The editor closed right after starting (exit code {process.returncode}).\n{tail}")
+        for editor in list_editors():
+            if editor["pid"] == process.pid:
+                request(editor, "ping")
+                return editor, True
+        time.sleep(0.2)
+    raise BridgeError(f"The editor started but its MCP server did not answer within {START_TIMEOUT} seconds. It may be turned off in Editor Settings > Network > MCP Server. Log: {log_path}")
+
+
+# --- MCP over stdin/stdout -------------------------------------------------------------------
+
+LOCAL_TOOLS = [
+    {
+        "name": "editor_start",
+        "description": "Opens a project in the Godot editor and waits until it is ready. Use this when the editor is not running. Can also create a new project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Absolute path of the project folder."},
+                "create": {"type": "boolean", "description": "Create a new project if the folder is empty or missing."},
+                "name": {"type": "string", "description": "Name of a newly created project."},
+                "headless": {"type": "boolean", "description": "Run without a window. Screenshots are then not available."},
+            },
+            "required": ["project"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "editor_list",
+        "description": "Lists the projects that are open in Godot editors, and which one the other tools act on.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+    },
+    {
+        "name": "editor_select",
+        "description": "Chooses the open project that the other tools act on. Only needed when several are open.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project": {"type": "string", "description": "Absolute path of the project folder."}},
+            "required": ["project"],
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+    },
+]
+
+
+class StdioServer:
+    def __init__(self, project):
+        self.project = project
+        self.write_lock = threading.Lock()
+        self.announced_offline = False
+
+    def send(self, message):
+        line = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+        with self.write_lock:
+            sys.stdout.buffer.write(line.encode("utf-8") + b"\n")
+            sys.stdout.buffer.flush()
+
+    def list_tools(self):
+        try:
+            tools = request(choose_editor(self.project), "tools/list")["tools"]
+            self.announced_offline = False
+        except BridgeError:
+            # Agents ask once, often before the editor is open. Offer what build.sh saved.
+            self.announced_offline = True
+            try:
+                tools = json.loads((Path(__file__).resolve().parent / "tools.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                tools = []
+        return LOCAL_TOOLS + tools
+
+    def call_local(self, name, args):
+        if name == "editor_list":
+            current = None
+            try:
+                current = choose_editor(self.project)["project_path"]
+            except BridgeError:
+                pass
+            return {"editors": list_editors(), "current": current}
+        if not isinstance(args.get("project"), str):
+            raise BridgeError("Missing argument 'project': the path of the project folder.")
+        if name == "editor_select":
+            editor = choose_editor(args["project"])
+            self.project = editor["project_path"]
+            return {"current": editor["project_path"]}
+        editor, started = start_editor(args["project"], bool(args.get("headless")), bool(args.get("create")), args.get("name"))
+        self.project = editor["project_path"]
+        return {"project": editor["project_path"], "started": started, "godot_version": editor["godot_version"], "access": editor["access"]}
+
+    def answer(self, message):
+        method = message.get("method")
+        params = message.get("params") or {}
+        if method == "initialize":
+            try:
+                result = request(choose_editor(self.project), "initialize", params)
+            except BridgeError:
+                wanted = params.get("protocolVersion")
+                result = {
+                    "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
+                    "serverInfo": {"name": "godot", "title": "Godot Engine", "version": "bridge"},
+                    "instructions": "Controls the Godot editor. It is not running right now: open a project with editor_start, then call editor_status.",
+                }
+            result["capabilities"] = {"tools": {"listChanged": True}}
+            return result
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": self.list_tools()}
+        if method == "tools/call":
+            name = params.get("name")
+            try:
+                if any(tool["name"] == name for tool in LOCAL_TOOLS):
+                    result = self.call_local(name, params.get("arguments") or {})
+                    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}], "isError": False}
+                editor = choose_editor(self.project)
+            except BridgeError as error:
+                return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+            return post_result(editor, message)
+        return post_result(choose_editor(self.project), message)
+
+    def handle(self, message):
+        reply = {"jsonrpc": "2.0", "id": message.get("id")}
+        try:
+            reply["result"] = self.answer(message)
+        except RpcError as error:
+            reply["error"] = error.error
+        except BridgeError as error:
+            reply["error"] = {"code": -32000, "message": str(error)}
+        except Exception as error:  # Never leave the agent without an answer.
+            reply["error"] = {"code": -32603, "message": f"{type(error).__name__}: {error}"}
+        self.send(reply)
+        if self.announced_offline and message.get("method") == "tools/call" and list_editors():
+            self.announced_offline = False
+            self.send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+
+    def run(self):
+        threads = []
+        for line in sys.stdin.buffer:
+            if not line.strip():
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON."}})
+                continue
+            if not isinstance(message, dict):
+                self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Expected a single JSON-RPC message."}})
+                continue
+            if "id" not in message or "method" not in message:
+                continue  # Notifications and replies need no answer, and the editor keeps no session.
+            if message["method"] in ("initialize", "ping"):
+                self.handle(message)
+                continue
+            # A long call must not hold up the others.
+            thread = threading.Thread(target=self.handle, args=(message,), daemon=True)
+            thread.start()
+            threads = [t for t in threads if t.is_alive()] + [thread]
+        for thread in threads:
+            thread.join()
+
+
+class RpcError(Exception):
+    def __init__(self, error):
+        super().__init__(error.get("message"))
+        self.error = error
+
+
+def post_result(editor, message):
+    try:
+        reply = post(editor, message)
+    except BridgeError as error:
+        if message.get("method") == "tools/call":
+            return {"content": [{"type": "text", "text": str(error)}], "isError": True}
+        raise
+    if "error" in reply:
+        raise RpcError(reply["error"])
+    return reply["result"]
+
+
+# --- Command line ----------------------------------------------------------------------------
+
+
+def print_tool(tool):
+    print(f"{tool['name']}\n  {tool['description']}\n")
+    schema = tool["inputSchema"]
+    for name, info in schema["properties"].items():
+        kind = "|".join(info["enum"]) if "enum" in info else info.get("type", "any")
+        note = " (required)" if name in schema.get("required", []) else ""
+        print(f"  {name}: {kind}{note}\n      {info['description']}")
+
+
+def command_tools(options):
+    tools = request(choose_editor(options.project), "tools/list")["tools"]
+    if options.name:
+        tools = [t for t in tools if t["name"] == options.name]
+        if not tools:
+            raise BridgeError(f"There is no tool '{options.name}'.")
+    if options.as_json:
+        print(json.dumps(tools, indent=2, ensure_ascii=False))
+    elif options.name:
+        print_tool(tools[0])
+    else:
+        group = None
+        for tool in sorted(tools, key=lambda t: t["_meta"]["godot/group"]):
+            if tool["_meta"]["godot/group"] != group:
+                group = tool["_meta"]["godot/group"]
+                print(f"\n{group}")
+            print(f"  {tool['name']:<22} {tool['description'].split('. ')[0].rstrip('.')}")
+
+
+def command_call(options):
+    args = {}
+    if options.json:
+        try:
+            args = json.loads(sys.stdin.read() if options.json == "-" else options.json)
+        except ValueError as error:
+            raise BridgeError(f"--json is not valid JSON: {error}")
+        if not isinstance(args, dict):
+            raise BridgeError("--json must be an object.")
+    for pair in options.arguments:
+        name, separator, value = pair.partition("=")
+        if not separator:
+            raise BridgeError(f"'{pair}' is not of the form name=value.")
+        try:
+            args[name] = json.loads(value)
+        except ValueError:
+            args[name] = value
+    result = request(choose_editor(options.project), "tools/call", {"name": options.tool, "arguments": args})
+    for item in result["content"]:
+        if item["type"] == "image":
+            path = options.output
+            if not path:
+                handle, path = tempfile.mkstemp(prefix="godot-", suffix=".png")
+                os.close(handle)
+            Path(path).write_bytes(base64.b64decode(item["data"]))
+            print(f"Picture saved to {os.path.abspath(path)}")
+        else:
+            text = item["text"]
+            try:
+                text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            except ValueError:
+                pass
+            print(text, file=sys.stderr if result["isError"] else sys.stdout)
+    return 1 if result["isError"] else 0
+
+
+def command_status(options):
+    editors = list_editors()
+    if not editors:
+        print("No Godot editor with an MCP server is running.")
+        return 1
+    for e in editors:
+        print(f"{e['project_name'] or 'unnamed'}\n  project: {e['project_path']}\n  Godot:   {e['godot_version']}\n  port:    {e['port']}\n  access:  {e['access']}\n  pid:     {e['pid']}")
+    return 0
+
+
+def command_start(options):
+    editor, started = start_editor(options.project_dir or options.project or ".", options.headless, options.create)
+    print(f"{'Started' if started else 'Already open'}: {editor['project_path']} on port {editor['port']} (pid {editor['pid']})")
+
+
+def command_http(options):
+    editor = choose_editor(options.project)
+    print(f"URL:    http://127.0.0.1:{editor['port']}/mcp\nHeader: Authorization: Bearer {read_token()}\n\nKeep the token private: it gives {editor['access']} access to the editor.")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="godot-mcp", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--project", metavar="DIR", help="project folder, when several are open")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    commands.add_parser("stdio", parents=[shared], help="serve MCP over stdin/stdout")
+    commands.add_parser("status", help="list the open editors")
+    start = commands.add_parser("start", parents=[shared], help="open the editor")
+    start.add_argument("project_dir", nargs="?", metavar="DIR")
+    start.add_argument("--headless", action="store_true", help="run without a window")
+    start.add_argument("--create", action="store_true", help="create the project if the folder is empty or missing")
+    tools = commands.add_parser("tools", parents=[shared], help="list the tools")
+    tools.add_argument("name", nargs="?")
+    tools.add_argument("--json", dest="as_json", action="store_true", help="print the full definitions")
+    call = commands.add_parser("call", parents=[shared], help="run a tool")
+    call.add_argument("tool")
+    call.add_argument("arguments", nargs="*", metavar="name=value")
+    call.add_argument("--json", metavar="OBJECT", help="arguments as JSON, or - to read them from stdin")
+    call.add_argument("--output", metavar="FILE", help="where to save a picture")
+    commands.add_parser("http", parents=[shared], help="show the address and token for HTTP clients")
+    options = parser.parse_args()
+
+    if options.command == "stdio":
+        StdioServer(options.project).run()
+        return 0
+    handler = {"status": command_status, "start": command_start, "tools": command_tools, "call": command_call, "http": command_http}[options.command]
+    try:
+        return handler(options) or 0
+    except BridgeError as error:
+        print(f"godot-mcp: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
