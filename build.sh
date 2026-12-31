@@ -27,6 +27,8 @@ cd "$src"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/config" "$tmp/data" "$tmp/cache"
+GODOT_BIN="$(ls -t "$src"/bin/godot.*.editor.* | head -n 1)" # The new build, not the installed editor.
+export GODOT_BIN
 export GODOT_MCP_HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_CACHE_HOME="$tmp/cache"
 "$here/godot-mcp" start "$tmp/project" --create --headless > /dev/null
 "$here/godot-mcp" tools --json > "$tmp/tools.json"

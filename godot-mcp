@@ -151,7 +151,11 @@ def find_godot():
         if os.access(custom, os.X_OK):
             return Path(custom)
         raise BridgeError(f"GODOT_BIN points to {custom}, which is not a program.")
-    folder = Path(os.path.realpath(__file__)).parent.parent / "godot" / "bin"
+    home = Path(os.path.realpath(__file__)).parent.parent
+    installed = home / "bin" / "godot"
+    if os.access(installed, os.X_OK):
+        return installed
+    folder = home / "godot" / "bin"
     candidates = [p for p in folder.glob("godot.*.editor.*") if p.is_file() and os.access(p, os.X_OK)]
     if not candidates:
         raise BridgeError(f"No Godot editor in {folder}. Run build.sh first, or set GODOT_BIN.")

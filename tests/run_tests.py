@@ -42,6 +42,8 @@ class Editor:
         self.project = self.dir / "project"
         self.env = dict(os.environ)
         self.env["GODOT_MCP_HOME"] = str(self.dir / "home")
+        # The bridge also reads this, and would otherwise open the installed editor.
+        self.env.setdefault("GODOT_BIN", str(max((HERE.parent.parent / "godot" / "bin").glob("godot.*.editor.*"), key=lambda p: p.stat().st_mtime)))
         for kind in ("CONFIG", "DATA", "CACHE"):
             self.env[f"XDG_{kind}_HOME"] = str(self.dir / kind.lower())
             (self.dir / kind.lower()).mkdir()
@@ -54,8 +56,7 @@ class Editor:
             self.launch(flags, headless)
 
     def launch(self, flags=(), headless=True):
-        binary = os.environ.get("GODOT_BIN") or str(max((HERE.parent.parent / "godot" / "bin").glob("godot.*.editor.*"), key=lambda p: p.stat().st_mtime))
-        command = [binary, "--editor", "--path", str(self.project), f"--mcp-port={self.port}", *flags]
+        command = [self.env["GODOT_BIN"], "--editor", "--path", str(self.project), f"--mcp-port={self.port}", *flags]
         if headless:
             command.append("--headless")
         self.log = open(self.dir / "editor.log", "wb")
