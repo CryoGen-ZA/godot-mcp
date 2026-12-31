@@ -12,14 +12,16 @@ another version tag.
 ## Build and install
 
 ```sh
-./build.sh module_mono_enabled=yes   # the editor with C#; leave the argument out for one without
-./install.sh                         # put the C# editor in ../bin
+./build.sh
 ```
 
-`build.sh` builds in `../godot`; set `GODOT_SRC` to use another engine checkout. `install.sh` puts the
-editor in `../bin/` as `godot`, with its C# files in `GodotSharp/` beside it. The `godot` command, the app
-launcher and `godot-mcp` all use that folder. To switch versions by hand, replace both, keeping those
+This builds the C# editor in `../godot` and installs it in `Applications/GodotBinaries/`, next to the `Godot`
+folder that holds this repository: `godot` is the editor and `GodotSharp/` its C# files. The `godot` command,
+the app launcher and `godot-mcp` all use that folder. To switch versions by hand, replace both, keeping those
 names: they must come from the same build.
+
+Close the editor before the build finishes. If it was still open, close it and run `./install.sh`, which only
+does the last step. Set `GODOT_SRC` to use another engine checkout, for both scripts.
 
 ## Add a module
 
@@ -31,27 +33,18 @@ folder in `modules/` that has a `config.py`, a `SCsub` and a `register_types.h`.
 This repo holds only the custom part. The rest is official Godot, unmodified. The two folders must sit
 side by side. Last built with Godot `4.8-stable` (commit `6b1d9928daae3867beddb1110a99468b4b09cf34`).
 
+Install the .NET SDK (last built with 10.0.115) and `wayland-devel`, then:
+
 ```sh
-mkdir Godot && cd Godot
+mkdir -p ~/Applications/Godot/nuget-local && cd ~/Applications/Godot
+dotnet nuget add source "$PWD/nuget-local" --name GodotLocal
 git clone git@github.com:CryoGen-ZA/cryos-godot-utils.git
 git clone --branch 4.8-stable https://github.com/godotengine/godot
 cd cryos-godot-utils
 ./build.sh
 ```
 
-For the editor with C# support, also install the .NET SDK (last built with 10.0.115), then:
-
-```sh
-./build.sh module_mono_enabled=yes
-cd ../godot
-bin/godot.linuxbsd.editor.x86_64.mono --headless --generate-mono-glue modules/mono/glue
-mkdir -p ../nuget-local
-dotnet nuget add source "$(realpath ../nuget-local)" --name GodotLocal
-python3 modules/mono/build_scripts/build_assemblies.py --godot-output-dir=./bin --push-nupkgs-local ../nuget-local
-```
-
-Then run `./install.sh` from this folder, and connect your agents again, as described in the README of the
-MCP server.
+Then connect your agents again, as described in the README of the MCP server.
 
 ## Upgrade Godot
 
@@ -63,13 +56,13 @@ cd ../cryos-godot-utils
 ./build.sh && python3 tests/run_tests.py && python3 tests/run_scene_overrides_tests.py
 ```
 
-For the C# editor, use the commands above and finish with `./install.sh`.
-
 Godot's internal C++ API can change between minor versions. If the build fails, the fixes belong in
 `modules/`, not in the Godot source. The tests show whether everything still works.
 
 ## Good to know
 
-- Tested on Linux only. This build uses X11 (through XWayland on a Wayland desktop), because the Wayland
-  build tools were not installed. For native Wayland: `sudo dnf install wayland-devel`, then rebuild.
+- Tested on Linux only. The editor supports Wayland and X11. To run it natively on Wayland, turn on
+  **Run > Platforms > Linuxbsd > Prefer Wayland** in the Editor Settings (with Advanced Settings on).
+- If one of several screens has a fractional scale, such as 120%, the automatic editor scale on Wayland becomes
+  200% on all of them. Set **Interface > Editor > Appearance > Display Scale** to a fixed value instead.
 - The editor binary is made for this computer. It is not meant to be copied to others.

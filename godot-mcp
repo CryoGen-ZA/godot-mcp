@@ -152,7 +152,7 @@ def find_godot():
             return Path(custom)
         raise BridgeError(f"GODOT_BIN points to {custom}, which is not a program.")
     home = Path(os.path.realpath(__file__)).parent.parent
-    installed = home / "bin" / "godot"
+    installed = home.parent / "GodotBinaries" / "godot"
     if os.access(installed, os.X_OK):
         return installed
     folder = home / "godot" / "bin"

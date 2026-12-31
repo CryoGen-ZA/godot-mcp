@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Builds the Godot editor with the modules in modules/ compiled in: the MCP server and Apply Overrides.
-# Usage: ./build.sh [extra scons arguments]
+# Builds the C# Godot editor with the modules in modules/ compiled in, and installs it with install.sh.
+# Usage: ./build.sh [extra scons arguments]; module_mono_enabled=no builds one without C#, not installed.
 # Environment: GODOT_SRC (engine checkout, default ../godot), JOBS (default: all threads but two)
 set -euo pipefail
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-src="${GODOT_SRC:-$here/../godot}"
+src="$(realpath "${GODOT_SRC:-$here/../godot}")"
+mono=yes
+case " $* " in *" module_mono_enabled=no "*) mono=no ;; esac
 threads="$(nproc)"
 jobs="${JOBS:-$((threads > 3 ? threads - 2 : 1))}"
 
@@ -13,7 +15,10 @@ if [ ! -x "$here/.venv/bin/scons" ]; then
 	"$here/.venv/bin/pip" install --quiet scons
 fi
 
-args=(platform=linuxbsd target=editor "custom_modules=$here/modules")
+# Without it, scons would quietly build an editor that only runs through XWayland.
+command -v wayland-scanner > /dev/null || { echo "Install the Wayland build tools first: sudo dnf install wayland-devel" >&2; exit 1; }
+
+args=(platform=linuxbsd target=editor module_mono_enabled=yes "custom_modules=$here/modules")
 # Static libstdc++ is a separate package on Fedora; link dynamically when it is missing.
 if [ "$(g++ -print-file-name=libstdc++.a)" = "libstdc++.a" ]; then
 	args+=(use_static_cpp=no)
@@ -21,6 +26,18 @@ fi
 
 cd "$src"
 "$here/.venv/bin/scons" "${args[@]}" "-j$jobs" "$@"
+
+# The C# files must match the engine version, so they are made again when the checkout changes.
+if [ "$mono" = yes ]; then
+	commit="$(git rev-parse HEAD)"
+	stamp="$src/bin/.csharp_commit"
+	if [ ! -d "$src/bin/GodotSharp" ] || [ "$(cat "$stamp" 2> /dev/null || true)" != "$commit" ]; then
+		bin/godot.linuxbsd.editor.x86_64.mono --headless --generate-mono-glue modules/mono/glue
+		mkdir -p "$here/../nuget-local"
+		python3 modules/mono/build_scripts/build_assemblies.py --godot-output-dir=./bin --push-nupkgs-local "$here/../nuget-local"
+		echo "$commit" > "$stamp"
+	fi
+fi
 
 # Save the tool list, so that agents see all tools even while no editor is open. This runs the new
 # editor for a moment on an empty project, with its own settings.
@@ -39,3 +56,7 @@ for file in "$tmp"/home/instances/*.json; do
 done
 mv "$tmp/tools.json" "$here/tools.json"
 echo "Ready: $(grep -c '^    "name"' "$here/tools.json") tools."
+
+if [ "$mono" = yes ]; then
+	GODOT_SRC="$src" "$here/install.sh"
+fi

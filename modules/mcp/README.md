@@ -20,8 +20,8 @@ building it. The commands below are run from there.
 ```
 
 The server starts with the editor, however you open it, as long as it is a build with this module. An
-official Godot download doesn't have it. `godot-mcp` opens `../bin/godot` if it exists, and otherwise the
-newest editor in `../godot/bin/`. Set `GODOT_BIN` to use another one.
+official Godot download doesn't have it. `godot-mcp` opens `Applications/GodotBinaries/godot` if it exists,
+and otherwise the newest editor in `../godot/bin/`. Set `GODOT_BIN` to use another one.
 
 Agents can also open the editor themselves with the `editor_start` tool.
 
