@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Godot editor with the MCP module compiled in.
+# Builds the Godot editor with the modules in modules/ compiled in: the MCP server and Apply Overrides.
 # Usage: ./build.sh [extra scons arguments]
 # Environment: GODOT_SRC (engine checkout, default ../godot), JOBS (default: all threads but two)
 set -euo pipefail
